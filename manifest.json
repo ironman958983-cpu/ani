@@ -5,7 +5,7 @@
     {
       "id": "aniabyss",
       "name": "AniAbyss",
-      "description": "AniAbyss direct MKV stream demo plugin",
+      "description": "AniAbyss Anime in hindi",
       "version": "1.0.0",
       "author": "Eren",
       "supportedTypes": ["movie", "tv"],
