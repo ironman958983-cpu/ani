@@ -5,6 +5,14 @@ const cheerio = require("cheerio-without-node-native");
 const BASE_URL = "https://aniabyss.xyz";
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
+const QUALITY_ORDER = {
+  "4K": 1,
+  "2160P": 1,
+  "1080P": 2,
+  "720P": 3,
+  "480P": 4
+};
+
 function slugify(text) {
   return String(text || "")
     .toLowerCase()
@@ -118,7 +126,7 @@ async function findAnimePage(titles, season) {
   return null;
 }
 
-// 3. Main Nuvio entry point (DOM-independent HTML block extraction)
+// 3. Main Nuvio entry point (Extracts ALL qualities: 4K, 1080p, 720p, 480p)
 async function getStreams(tmdbId, type, season, episode) {
   try {
     const meta = await getMetadata(tmdbId, type);
@@ -151,20 +159,25 @@ async function getStreams(tmdbId, type, season, episode) {
     const streams = [];
     const seenIds = new Set();
 
-    // Har watch link aur uske aas-paas ke 600 chars se episode number, quality aur file size nikalna
+    // Har watch link ko uske exact sibling/adjacent download link (/episode-X/quality) ke saath pair karna
     const watchRegex = /https?:\/\/dl\.aniabyss\.xyz\/watch\/([a-f0-9]+)/gi;
-    let match;
+    const allMatches = [...pageHtml.matchAll(watchRegex)];
 
-    while ((match = watchRegex.exec(pageHtml)) !== null) {
+    for (let i = 0; i < allMatches.length; i++) {
+      const match = allMatches[i];
       const watchUrl = match[0];
       const fileId = match[1];
       if (seenIds.has(fileId)) continue;
 
-      const startIdx = Math.max(0, match.index - 400);
-      const endIdx = Math.min(pageHtml.length, match.index + 600);
+      // Window ko pichhle aur agle watch link ke beech limit karein taaki qualities mix na hon
+      const prevEnd = i > 0 ? allMatches[i - 1].index + allMatches[i - 1][0].length : 0;
+      const nextStart = i + 1 < allMatches.length ? allMatches[i + 1].index : pageHtml.length;
+
+      const startIdx = Math.max(prevEnd, match.index - 350);
+      const endIdx = Math.min(nextStart, match.index + 450);
       const chunk = pageHtml.slice(startIdx, endIdx);
 
-      // Download path: /blue-box-season-2/episode-2/4k
+      // Download path: /<slug>/episode-2/1080p ya /<slug>/episode-2/4k
       const epMatch = chunk.match(/\/episode-(\d+)\/([^"'/?#<>\s]+)/i);
       let epNum = epMatch ? Number(epMatch[1]) : null;
       let rawQuality = epMatch ? epMatch[2].toUpperCase() : "";
@@ -190,6 +203,7 @@ async function getStreams(tmdbId, type, season, episode) {
         title: `${meta.title} S${targetSeason}E${targetEp} [${rawQuality}]${sizeText}`,
         url: `https://dl.aniabyss.xyz/stream/${fileId}`,
         quality: rawQuality === "4K" ? "2160p" : rawQuality.toLowerCase(),
+        _order: QUALITY_ORDER[rawQuality] || 99,
         headers: {
           "Referer": watchUrl,
           "User-Agent": USER_AGENT
@@ -200,7 +214,9 @@ async function getStreams(tmdbId, type, season, episode) {
       });
     }
 
-    return streams;
+    // Qualities ko 4K -> 1080P -> 720P -> 480P order mein sort karein
+    streams.sort((a, b) => a._order - b._order);
+    return streams.map(({ _order, ...rest }) => rest);
   } catch (err) {
     return [];
   }
