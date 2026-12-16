@@ -12,30 +12,45 @@ function slugify(text) {
     .replace(/^-+|-+$/g, "");
 }
 
-// 1. TMDB web page se direct title nikalna (bina blocked API ke)
-async function getMetadata(tmdbId, type) {
-  const isSeries = type === "series" || type === "tv";
-  const endpoint = isSeries ? "tv" : "movie";
-
+// 1. Block-proof Metadata: TMDB ID -> ARM API -> AniList GraphQL (English + Romaji title)
+async function getMetadata(tmdbId) {
   try {
-    const webUrl = `https://www.themoviedb.org/${endpoint}/${tmdbId}`;
-    const res = await fetch(webUrl, {
-      headers: {
-        "User-Agent": USER_AGENT,
-        "Accept-Language": "en-US,en;q=0.9"
+    const armRes = await fetch(`https://arm.haglund.dev/api/v2/themoviedb?id=${tmdbId}`);
+    if (armRes.ok) {
+      const armData = await armRes.json();
+      const entry = Array.isArray(armData) ? armData[0] : armData;
+
+      if (entry && entry.anilist) {
+        const query = `query ($id: Int) { Media(id: $id, type: ANIME) { title { english romaji } episodes } }`;
+        const alRes = await fetch("https://graphql.anilist.co", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ query, variables: { id: Number(entry.anilist) } })
+        });
+        if (alRes.ok) {
+          const alJson = await alRes.json();
+          const media = alJson && alJson.data && alJson.data.Media;
+          if (media && media.title) {
+            return {
+              title: media.title.english || media.title.romaji,
+              romaji: media.title.romaji || "",
+              s1Count: media.episodes || 25
+            };
+          }
+        }
       }
-    });
-    if (res.ok) {
-      const html = await res.text();
-      const $ = cheerio.load(html);
-      let title = $('meta[property="og:title"]').attr("content") || $("title").text();
-      if (title) {
-        title = title
-          .replace(/\s*\((?:TV Series|Movie|TV Mini Series)?\s*\d{4}.*$/i, "")
-          .replace(/\s*—\s*The Movie Database.*$/i, "")
-          .trim();
-        if (title) {
-          return { title };
+
+      if (entry && entry.myanimelist) {
+        const malRes = await fetch(`https://api.jikan.moe/v4/anime/${entry.myanimelist}`);
+        if (malRes.ok) {
+          const malJson = await malRes.json();
+          if (malJson && malJson.data) {
+            return {
+              title: malJson.data.title_english || malJson.data.title,
+              romaji: malJson.data.title || "",
+              s1Count: malJson.data.episodes || 25
+            };
+          }
         }
       }
     }
@@ -59,56 +74,59 @@ async function fetchHtml(url) {
   }
 }
 
-// 2. Direct slug + AniAbyss ke /search?q= se anime page dhoondhna
-async function findAnimePage(title, season) {
-  const baseSlug = slugify(title);
-  const compactSlug = baseSlug.replace(/-/g, "");
+// 2. Direct slug + /search?q= se AniAbyss page dhoondhna
+async function findAnimePage(titles, season) {
   const targetSeason = season ? Number(season) : 1;
 
-  // Pehle direct slug candidates try karein
-  const directCandidates = [];
-  if (targetSeason > 1) {
-    directCandidates.push(`${BASE_URL}/anime/${baseSlug}-season-${targetSeason}`);
-    directCandidates.push(`${BASE_URL}/anime/${compactSlug}-season-${targetSeason}`);
-    directCandidates.push(`${BASE_URL}/anime/${baseSlug}-${targetSeason}`);
-  }
-  directCandidates.push(`${BASE_URL}/anime/${baseSlug}`);
-  directCandidates.push(`${BASE_URL}/anime/${compactSlug}`);
+  for (const title of titles) {
+    if (!title) continue;
+    const baseSlug = slugify(title);
+    const compactSlug = baseSlug.replace(/-/g, "");
 
-  for (const url of directCandidates) {
-    const html = await fetchHtml(url);
-    if (html && html.includes("dl.aniabyss.xyz/watch/")) {
-      return html;
+    const directCandidates = [];
+    if (targetSeason > 1) {
+      directCandidates.push(`${BASE_URL}/anime/${baseSlug}-season-${targetSeason}`);
+      directCandidates.push(`${BASE_URL}/anime/${compactSlug}-season-${targetSeason}`);
+      directCandidates.push(`${BASE_URL}/anime/${baseSlug}-${targetSeason}`);
     }
-  }
+    directCandidates.push(`${BASE_URL}/anime/${baseSlug}`);
+    directCandidates.push(`${BASE_URL}/anime/${compactSlug}`);
 
-  // Fallback: Official /search?q= endpoint use karein
-  const searchUrl = `${BASE_URL}/search?q=${encodeURIComponent(title)}`;
-  const searchHtml = await fetchHtml(searchUrl);
-  if (searchHtml) {
-    const $ = cheerio.load(searchHtml);
-    const links = [];
-
-    $('a[href*="/anime/"]').each((_, el) => {
-      const href = $(el).attr("href");
-      if (href) {
-        const full = href.startsWith("http") ? href : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;
-        if (!links.includes(full)) links.push(full);
+    for (const url of directCandidates) {
+      const html = await fetchHtml(url);
+      if (html && html.includes("dl.aniabyss.xyz/watch/")) {
+        return html;
       }
-    });
+    }
 
-    if (links.length > 0) {
-      let chosenUrl = links[0];
-      if (targetSeason > 1) {
-        const seasonMatch = links.find(
-          (l) => l.includes(`season-${targetSeason}`) || l.endsWith(`-${targetSeason}`)
-        );
-        if (seasonMatch) chosenUrl = seasonMatch;
-      }
+    // Search fallback (/search?q=)
+    const searchUrl = `${BASE_URL}/search?q=${encodeURIComponent(title)}`;
+    const searchHtml = await fetchHtml(searchUrl);
+    if (searchHtml) {
+      const $ = cheerio.load(searchHtml);
+      const links = [];
 
-      const pageHtml = await fetchHtml(chosenUrl);
-      if (pageHtml && pageHtml.includes("dl.aniabyss.xyz/watch/")) {
-        return pageHtml;
+      $('a[href*="/anime/"]').each((_, el) => {
+        const href = $(el).attr("href");
+        if (href) {
+          const full = href.startsWith("http") ? href : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;
+          if (!links.includes(full)) links.push(full);
+        }
+      });
+
+      if (links.length > 0) {
+        let chosenUrl = links[0];
+        if (targetSeason > 1) {
+          const seasonMatch = links.find(
+            (l) => l.includes(`season-${targetSeason}`) || l.endsWith(`-${targetSeason}`)
+          );
+          if (seasonMatch) chosenUrl = seasonMatch;
+        }
+
+        const pageHtml = await fetchHtml(chosenUrl);
+        if (pageHtml && pageHtml.includes("dl.aniabyss.xyz/watch/")) {
+          return pageHtml;
+        }
       }
     }
   }
@@ -116,10 +134,10 @@ async function findAnimePage(title, season) {
   return null;
 }
 
-// 3. Main function jo Nuvio call karta hai
+// 3. Main Nuvio entry point
 async function getStreams(tmdbId, type, season, episode) {
   try {
-    const meta = await getMetadata(tmdbId, type);
+    const meta = await getMetadata(tmdbId);
     if (!meta || !meta.title) {
       console.log(`[AniAbyss] Metadata nahi mila for TMDB ID: ${tmdbId}`);
       return [];
@@ -129,25 +147,17 @@ async function getStreams(tmdbId, type, season, episode) {
     let targetSeason = season ? Number(season) : 1;
     let targetEp = episode ? Number(episode) : 1;
 
-    // Agar TMDB ne Season 2 episodes ko Season 1 mein joda hai (jaise Blue Box S1 E26 -> Season 2 Ep 1)
-    if (targetSeason === 1 && targetEp > 12) {
-      const s1Html = await fetchHtml(`${BASE_URL}/anime/${baseSlug}`);
-      if (s1Html) {
-        const s1Episodes = [...s1Html.matchAll(/\/episode-(\d+)\//gi)].map((m) => Number(m[1]));
-        const maxS1Ep = s1Episodes.length > 0 ? Math.max(...s1Episodes) : 0;
-
-        if (maxS1Ep > 0 && targetEp > maxS1Ep) {
-          const s2Html = await fetchHtml(`${BASE_URL}/anime/${baseSlug}-season-2`);
-          if (s2Html && s2Html.includes("dl.aniabyss.xyz/watch/")) {
-            targetSeason = 2;
-            targetEp = targetEp - maxS1Ep;
-          }
-        }
+    // Continuous Season 1 numbering adjustment (e.g. Blue Box S1 E26 -> Season 2 Ep 1)
+    if (targetSeason === 1 && targetEp > meta.s1Count) {
+      const s2Html = await fetchHtml(`${BASE_URL}/anime/${baseSlug}-season-2`);
+      if (s2Html && s2Html.includes("dl.aniabyss.xyz/watch/")) {
+        targetSeason = 2;
+        targetEp = targetEp - meta.s1Count;
       }
     }
 
     console.log(`[AniAbyss] Searching: ${meta.title} | S${targetSeason}E${targetEp}`);
-    const pageHtml = await findAnimePage(meta.title, targetSeason);
+    const pageHtml = await findAnimePage([meta.title, meta.romaji], targetSeason);
     if (!pageHtml) {
       console.log(`[AniAbyss] Page HTML nahi mila for ${meta.title}`);
       return [];
