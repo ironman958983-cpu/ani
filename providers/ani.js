@@ -12,17 +12,53 @@ function slugify(text) {
     .replace(/^-+|-+$/g, "");
 }
 
-// 1. Verified Working Metadata: Wikidata API (TMDB ID P4983 -> English Title + Aliases)
-async function getMetadata(tmdbId) {
+// 1. Block-proof Metadata: DuckDuckGo TMDB Search -> TMDB API -> Wikidata
+async function getMetadata(tmdbId, type) {
+  const isSeries = type === "series" || type === "tv";
+  const endpoint = isSeries ? "tv" : "movie";
+
+  // Method A: DuckDuckGo HTML search for TMDB page title (bypasses ISP/403 blocks)
+  try {
+    const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:themoviedb.org/${endpoint}/${tmdbId}`)}`;
+    const res = await fetch(ddgUrl, { headers: { "User-Agent": USER_AGENT } });
+    if (res.ok) {
+      const html = await res.text();
+      const $ = cheerio.load(html);
+      const resultTitle = $(".result__a").first().text().trim();
+      if (resultTitle) {
+        const cleanTitle = resultTitle
+          .replace(/\s*\((?:TV Series|Movie|TV Mini Series)?\s*\d{4}.*$/i, "")
+          .replace(/\s*—\s*The Movie Database.*$/i, "")
+          .replace(/\s*-\s*TMDB.*$/i, "")
+          .trim();
+        if (cleanTitle && cleanTitle.length > 1) {
+          return { title: cleanTitle, allTitles: [cleanTitle] };
+        }
+      }
+    }
+  } catch (e) {}
+
+  // Method B: Direct TMDB API fallback
+  try {
+    const res = await fetch(`https://api.themoviedb.org/3/${endpoint}/${tmdbId}?api_key=439c478a771f35c05022f9feabcca01c`);
+    if (res.ok) {
+      const data = await res.json();
+      const title = data.name || data.title;
+      if (title) {
+        return { title, allTitles: [title, data.original_name].filter(Boolean) };
+      }
+    }
+  } catch (e) {}
+
+  // Method C: Wikidata P4983 fallback
   try {
     const searchWd = `https://www.wikidata.org/w/api.php?action=query&list=search&srsearch=haswbstatement:P4983=${tmdbId}&format=json`;
-    const sRes = await fetch(searchWd, { headers: { "User-Agent": USER_AGENT } });
+    const sRes = await fetch(searchWd);
     if (sRes.ok) {
       const sJson = await sRes.json();
       const qid = sJson?.query?.search?.[0]?.title;
       if (qid) {
-        const wdUrl = `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=labels|aliases&languages=en&format=json`;
-        const eRes = await fetch(wdUrl, { headers: { "User-Agent": USER_AGENT } });
+        const eRes = await fetch(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=labels|aliases&languages=en&format=json`);
         if (eRes.ok) {
           const eJson = await eRes.json();
           const entity = eJson?.entities?.[qid];
@@ -55,7 +91,7 @@ async function fetchHtml(url) {
   }
 }
 
-// 2. Direct Slug + Sitemap.xml se exact AniAbyss anime page nikalna
+// 2. Direct Slug + Sitemap.xml se exact AniAbyss page nikalna
 async function findAnimePage(titles, season) {
   const targetSeason = season ? Number(season) : 1;
   const candidateUrls = [];
@@ -81,7 +117,7 @@ async function findAnimePage(titles, season) {
     }
   }
 
-  // Fallback: Check sitemap.xml for matching anime slug
+  // Sitemap fallback
   const sitemap = await fetchHtml(`${BASE_URL}/sitemap.xml`);
   if (sitemap) {
     const allSlugs = [...sitemap.matchAll(/https?:\/\/aniabyss\.xyz\/anime\/([a-z0-9-]+)/gi)].map((m) => m[0]);
@@ -107,7 +143,7 @@ async function findAnimePage(titles, season) {
 // 3. Main Nuvio entry point
 async function getStreams(tmdbId, type, season, episode) {
   try {
-    const meta = await getMetadata(tmdbId);
+    const meta = await getMetadata(tmdbId, type);
     if (!meta || !meta.title) {
       console.log(`[AniAbyss] Metadata nahi mila for TMDB ID: ${tmdbId}`);
       return [];
