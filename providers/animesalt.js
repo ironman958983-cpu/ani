@@ -111,7 +111,6 @@ async function findContentHtml(titles, isSeries, season, episode) {
     if (html) return html;
   }
 
-  // Fallback: Search AnimeSalt and test top 5 matches
   for (const t of titles) {
     try {
       const searchRes = await fetchWithTimeout(`${SITE_URL}/?s=${encodeURIComponent(t)}`, {
@@ -147,19 +146,19 @@ async function findContentHtml(titles, isSeries, season, episode) {
 
 async function resolveVplayerIframe(iframeUrl, metaTitle, labelTag) {
   try {
-    const parsed = new URL(iframeUrl);
-    const vidMatch = parsed.pathname.match(/\/video\/([a-zA-Z0-9]+)/);
-    if (!vidMatch) return null;
+    const parts = iframeUrl.match(/^(https?:\/\/[^/]+)\/video\/([a-zA-Z0-9]+)/);
+    if (!parts) return null;
 
-    const vid = vidMatch[1];
-    const apiUrl = `${parsed.origin}/player/index.php?data=${vid}&do=getVideo`;
+    const origin = parts[1];
+    const vid = parts[2];
+    const apiUrl = `${origin}/player/index.php?data=${vid}&do=getVideo`;
 
     const res = await fetchWithTimeout(apiUrl, {
       method: "POST",
       headers: {
         "User-Agent": USER_AGENT,
         "Referer": iframeUrl,
-        "Origin": parsed.origin,
+        "Origin": origin,
         "X-Requested-With": "XMLHttpRequest",
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
       },
@@ -178,7 +177,7 @@ async function resolveVplayerIframe(iframeUrl, metaTitle, labelTag) {
       quality: "1080p",
       headers: {
         "Referer": iframeUrl,
-        "Origin": parsed.origin,
+        "Origin": origin,
         "User-Agent": USER_AGENT
       },
       behaviorHints: {
