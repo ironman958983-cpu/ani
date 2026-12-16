@@ -12,37 +12,29 @@ function slugify(text) {
     .replace(/^-+|-+$/g, "");
 }
 
-// 1. Check multiple block-proof ways to turn TMDB ID -> Anime Title
+// 1. Metadata Resolver (TMDB API -> Brave Search -> Wikidata)
 async function getMetadata(tmdbId, type) {
   const isSeries = type === "series" || type === "tv";
   const endpoint = isSeries ? "tv" : "movie";
-  const logs = [];
 
-  // Source 1: TMDB API (with Nuvio/TMDB public Bearer token + API key)
   try {
     const res = await fetch(`https://api.themoviedb.org/3/${endpoint}/${tmdbId}?api_key=439c478a771f35c05022f9feabcca01c`);
-    logs.push(`TMDB:${res.status}`);
     if (res.ok) {
       const data = await res.json();
       const title = data.name || data.title;
       if (title) {
         const s1 = (data.seasons || []).find((s) => s.season_number === 1);
-        return { title, allTitles: [title, data.original_name].filter(Boolean), s1Count: s1 ? s1.episode_count : 25, logs };
+        return { title, allTitles: [title, data.original_name].filter(Boolean), s1Count: s1 ? s1.episode_count : 25 };
       }
     }
-  } catch (e) {
-    logs.push(`TMDB:ERR`);
-  }
+  } catch (e) {}
 
-  // Source 2: Jikan / AniList via Bing/Yahoo/Brave Search (since DDG & TMDB are blocked on ISP)
   try {
     const searchUrl = `https://search.brave.com/search?q=${encodeURIComponent(`site:themoviedb.org/${endpoint}/${tmdbId}`)}`;
     const res = await fetch(searchUrl, { headers: { "User-Agent": USER_AGENT } });
-    logs.push(`Brave:${res.status}`);
     if (res.ok) {
       const html = await res.text();
       const $ = cheerio.load(html);
-      const rawTitle = $("title").text() + " " + $(".title").first().text();
       const match = html.match(/<title[^>]*>([^<]+)<\/title>/i);
       const heading = $(".snippet-title").first().text().trim() || (match ? match[1] : "");
       if (heading && !heading.toLowerCase().includes("brave search")) {
@@ -51,19 +43,15 @@ async function getMetadata(tmdbId, type) {
           .replace(/\s*—\s*The Movie Database.*$/i, "")
           .trim();
         if (cleanTitle) {
-          return { title: cleanTitle, allTitles: [cleanTitle], s1Count: 25, logs };
+          return { title: cleanTitle, allTitles: [cleanTitle], s1Count: 25 };
         }
       }
     }
-  } catch (e) {
-    logs.push(`Brave:ERR`);
-  }
+  } catch (e) {}
 
-  // Source 3: Wikidata P4983
   try {
     const searchWd = `https://www.wikidata.org/w/api.php?action=query&list=search&srsearch=haswbstatement:P4983=${tmdbId}&format=json`;
     const sRes = await fetch(searchWd);
-    logs.push(`WD:${sRes.status}`);
     if (sRes.ok) {
       const sJson = await sRes.json();
       const qid = sJson?.query?.search?.[0]?.title;
@@ -76,16 +64,14 @@ async function getMetadata(tmdbId, type) {
           const aliases = (entity?.aliases?.en || []).map((a) => a.value);
           const titles = [label, ...aliases].filter(Boolean);
           if (titles.length > 0) {
-            return { title: titles[0], allTitles: titles, s1Count: 25, logs };
+            return { title: titles[0], allTitles: titles, s1Count: 25 };
           }
         }
       }
     }
-  } catch (e) {
-    logs.push(`WD:ERR`);
-  }
+  } catch (e) {}
 
-  return { title: null, logs };
+  return null;
 }
 
 async function fetchHtml(url) {
@@ -132,23 +118,17 @@ async function findAnimePage(titles, season) {
   return null;
 }
 
+// 3. Main Nuvio entry point (DOM-independent HTML block extraction)
 async function getStreams(tmdbId, type, season, episode) {
   try {
     const meta = await getMetadata(tmdbId, type);
-
-    // Agar metadata fail hua toh exact reason Nuvio card par dikhayein
-    if (!meta || !meta.title) {
-      return [{
-        name: `MetaFail (${tmdbId}) -> ${(meta?.logs || []).join(" | ")}`,
-        title: "Metadata lookup status",
-        url: "https://dl.aniabyss.xyz/stream/test"
-      }];
-    }
+    if (!meta || !meta.title) return [];
 
     const baseSlug = slugify(meta.title);
     let targetSeason = season ? Number(season) : 1;
     let targetEp = episode ? Number(episode) : 1;
 
+    // Continuous Season 1 numbering adjustment (e.g. Blue Box S1 E27 -> Season 2 Ep 2)
     if (targetSeason === 1 && targetEp > 12) {
       const s1Html = await fetchHtml(`${BASE_URL}/anime/${baseSlug}`);
       if (s1Html) {
@@ -166,48 +146,43 @@ async function getStreams(tmdbId, type, season, episode) {
     }
 
     const pageHtml = await findAnimePage(meta.allTitles, targetSeason);
-    if (!pageHtml) {
-      return [{
-        name: `Title="${meta.title}" | Page not found on AniAbyss`,
-        title: meta.title,
-        url: "https://dl.aniabyss.xyz/stream/test"
-      }];
-    }
+    if (!pageHtml) return [];
 
-    const $ = cheerio.load(pageHtml);
     const streams = [];
     const seenIds = new Set();
 
-    $('a[href*="dl.aniabyss.xyz/watch/"]').each((_, el) => {
-      const watchUrl = $(el).attr("href");
-      const idMatch = watchUrl && watchUrl.match(/\/watch\/([a-f0-9]+)/i);
-      if (!idMatch) return;
+    // Har watch link aur uske aas-paas ke 600 chars se episode number, quality aur file size nikalna
+    const watchRegex = /https?:\/\/dl\.aniabyss\.xyz\/watch\/([a-f0-9]+)/gi;
+    let match;
 
-      const fileId = idMatch[1];
-      if (seenIds.has(fileId)) return;
+    while ((match = watchRegex.exec(pageHtml)) !== null) {
+      const watchUrl = match[0];
+      const fileId = match[1];
+      if (seenIds.has(fileId)) continue;
 
-      const actionBox = $(el).parent();
-      const rowBox = actionBox.parent();
-      const dlHref = actionBox.find('a[href*="/episode-"]').attr("href") || "";
+      const startIdx = Math.max(0, match.index - 400);
+      const endIdx = Math.min(pageHtml.length, match.index + 600);
+      const chunk = pageHtml.slice(startIdx, endIdx);
 
-      const epMatch = dlHref.match(/\/episode-(\d+)\/([^/?#]+)/i);
+      // Download path: /blue-box-season-2/episode-2/4k
+      const epMatch = chunk.match(/\/episode-(\d+)\/([^"'/?#<>\s]+)/i);
       let epNum = epMatch ? Number(epMatch[1]) : null;
       let rawQuality = epMatch ? epMatch[2].toUpperCase() : "";
 
       if (epNum === null) {
-        const fallbackEp = rowBox.parent().parent().text().match(/(?:Episode|Ep)\s*0?(\d+)/i);
-        epNum = fallbackEp ? Number(fallbackEp[1]) : null;
+        const textEp = chunk.match(/(?:Episode|Ep)\s*0?(\d+)/i);
+        epNum = textEp ? Number(textEp[1]) : null;
       }
 
-      if (epNum !== targetEp) return;
+      if (epNum !== targetEp) continue;
       seenIds.add(fileId);
 
-      const rowText = rowBox.text();
       if (!rawQuality) {
-        const qMatch = rowText.match(/(4K|2160p|1080p|720p|480p)/i);
+        const qMatch = chunk.match(/(4K|2160p|1080p|720p|480p)/i);
         rawQuality = qMatch ? qMatch[1].toUpperCase() : "1080P";
       }
-      const sizeMatch = rowText.match(/([\d.]+\s*[GM]i?B)/i);
+
+      const sizeMatch = chunk.match(/([\d.]+\s*[GM]i?B)/i);
       const sizeText = sizeMatch ? ` • ${sizeMatch[1]}` : "";
 
       streams.push({
@@ -223,21 +198,11 @@ async function getStreams(tmdbId, type, season, episode) {
           bingeGroup: `aniabyss-${rawQuality.toLowerCase()}`
         }
       });
-    });
+    }
 
-    if (streams.length > 0) return streams;
-
-    return [{
-      name: `Title="${meta.title}" | S${targetSeason}E${targetEp} not found`,
-      title: meta.title,
-      url: "https://dl.aniabyss.xyz/stream/test"
-    }];
+    return streams;
   } catch (err) {
-    return [{
-      name: `Error: ${err.message}`,
-      title: "Runtime Error",
-      url: "https://dl.aniabyss.xyz/stream/test"
-    }];
+    return [];
   }
 }
 
