@@ -50,7 +50,7 @@ async function getStreams(tmdbId, type, season, episode) {
   }
 
   return [{
-    name: "AniAbyss Debug Info",
+    name: debugInfo,
     title: debugInfo,
     url: "https://dl.aniabyss.xyz/stream/test"
   }];
