@@ -12,25 +12,25 @@ function slugify(text) {
     .replace(/^-+|-+$/g, "");
 }
 
-// 1. Block-proof Metadata: TMDB ID -> ARM API -> AniList GraphQL (English + Romaji title)
-async function getMetadata(tmdbId) {
+// 1. Multi-source block-proof Metadata (ARM v1 -> AniList -> Wikidata -> TMDB)
+async function getMetadata(tmdbId, type) {
+  // Source A: ARM v1 API + AniList GraphQL
   try {
-    const armRes = await fetch(`https://arm.haglund.dev/api/v2/themoviedb?id=${tmdbId}`);
+    const armRes = await fetch(`https://arm.haglund.dev/api/v1/ids?service=themoviedb&id=${tmdbId}`);
     if (armRes.ok) {
       const armData = await armRes.json();
-      const entry = Array.isArray(armData) ? armData[0] : armData;
-
-      if (entry && entry.anilist) {
+      const anilistId = armData && (armData.anilist || (Array.isArray(armData) && armData[0]?.anilist));
+      if (anilistId) {
         const query = `query ($id: Int) { Media(id: $id, type: ANIME) { title { english romaji } episodes } }`;
         const alRes = await fetch("https://graphql.anilist.co", {
           method: "POST",
           headers: { "Content-Type": "application/json", "Accept": "application/json" },
-          body: JSON.stringify({ query, variables: { id: Number(entry.anilist) } })
+          body: JSON.stringify({ query, variables: { id: Number(anilistId) } })
         });
         if (alRes.ok) {
           const alJson = await alRes.json();
-          const media = alJson && alJson.data && alJson.data.Media;
-          if (media && media.title) {
+          const media = alJson?.data?.Media;
+          if (media?.title) {
             return {
               title: media.title.english || media.title.romaji,
               romaji: media.title.romaji || "",
@@ -39,19 +39,41 @@ async function getMetadata(tmdbId) {
           }
         }
       }
+    }
+  } catch (e) {}
 
-      if (entry && entry.myanimelist) {
-        const malRes = await fetch(`https://api.jikan.moe/v4/anime/${entry.myanimelist}`);
-        if (malRes.ok) {
-          const malJson = await malRes.json();
-          if (malJson && malJson.data) {
-            return {
-              title: malJson.data.title_english || malJson.data.title,
-              romaji: malJson.data.title || "",
-              s1Count: malJson.data.episodes || 25
-            };
+  // Source B: Wikidata API (Never blocked by ISPs, maps TMDB TV ID P4983 -> English Label)
+  try {
+    const wdUrl = `https://www.wikidata.org/w/api.php?action=wbgetentities&sites=&format=json&origin=*&props=labels&languages=en&ids=`;
+    const searchWd = `https://www.wikidata.org/w/api.php?action=query&list=search&srsearch=haswbstatement:P4983=${tmdbId}&format=json`;
+    const sRes = await fetch(searchWd, { headers: { "User-Agent": USER_AGENT } });
+    if (sRes.ok) {
+      const sJson = await sRes.json();
+      const qid = sJson?.query?.search?.[0]?.title;
+      if (qid) {
+        const eRes = await fetch(`${wdUrl}${qid}`, { headers: { "User-Agent": USER_AGENT } });
+        if (eRes.ok) {
+          const eJson = await eRes.json();
+          const label = eJson?.entities?.[qid]?.labels?.en?.value;
+          if (label) {
+            return { title: label, romaji: "", s1Count: 25 };
           }
         }
+      }
+    }
+  } catch (e) {}
+
+  // Source C: TMDB API fallback
+  try {
+    const isSeries = type === "series" || type === "tv";
+    const endpoint = isSeries ? "tv" : "movie";
+    const tmdbRes = await fetch(`https://api.themoviedb.org/3/${endpoint}/${tmdbId}?api_key=439c478a771f35c05022f9feabcca01c`);
+    if (tmdbRes.ok) {
+      const data = await tmdbRes.json();
+      const title = data.name || data.title;
+      if (title) {
+        const s1 = (data.seasons || []).find((s) => s.season_number === 1);
+        return { title, romaji: data.original_name || "", s1Count: s1 ? s1.episode_count : 25 };
       }
     }
   } catch (e) {}
@@ -137,7 +159,7 @@ async function findAnimePage(titles, season) {
 // 3. Main Nuvio entry point
 async function getStreams(tmdbId, type, season, episode) {
   try {
-    const meta = await getMetadata(tmdbId);
+    const meta = await getMetadata(tmdbId, type);
     if (!meta || !meta.title) {
       console.log(`[AniAbyss] Metadata nahi mila for TMDB ID: ${tmdbId}`);
       return [];
