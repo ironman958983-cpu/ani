@@ -126,7 +126,7 @@ async function findAnimePage(titles, season) {
   return null;
 }
 
-// 3. Main Nuvio entry point (Extracts ALL qualities: 4K, 1080p, 720p, 480p)
+// 3. Extract ALL 4 Qualities (4K, 1080p, 720p, 480p) from Next.js JSON payload
 async function getStreams(tmdbId, type, season, episode) {
   try {
     const meta = await getMetadata(tmdbId, type);
@@ -136,7 +136,7 @@ async function getStreams(tmdbId, type, season, episode) {
     let targetSeason = season ? Number(season) : 1;
     let targetEp = episode ? Number(episode) : 1;
 
-    // Continuous Season 1 numbering adjustment (e.g. Blue Box S1 E27 -> Season 2 Ep 2)
+    // Continuous Season 1 numbering adjustment (e.g. Blue Box S1 E28 -> Season 2 Ep 3)
     if (targetSeason === 1 && targetEp > 12) {
       const s1Html = await fetchHtml(`${BASE_URL}/anime/${baseSlug}`);
       if (s1Html) {
@@ -156,65 +156,92 @@ async function getStreams(tmdbId, type, season, episode) {
     const pageHtml = await findAnimePage(meta.allTitles, targetSeason);
     if (!pageHtml) return [];
 
+    // Unescape Next.js RSC script payload quotes
+    const cleanHtml = pageHtml.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+
     const streams = [];
     const seenIds = new Set();
 
-    // Har watch link ko uske exact sibling/adjacent download link (/episode-X/quality) ke saath pair karna
-    const watchRegex = /https?:\/\/dl\.aniabyss\.xyz\/watch\/([a-f0-9]+)/gi;
-    const allMatches = [...pageHtml.matchAll(watchRegex)];
-
-    for (let i = 0; i < allMatches.length; i++) {
-      const match = allMatches[i];
-      const watchUrl = match[0];
-      const fileId = match[1];
-      if (seenIds.has(fileId)) continue;
-
-      // Window ko pichhle aur agle watch link ke beech limit karein taaki qualities mix na hon
-      const prevEnd = i > 0 ? allMatches[i - 1].index + allMatches[i - 1][0].length : 0;
-      const nextStart = i + 1 < allMatches.length ? allMatches[i + 1].index : pageHtml.length;
-
-      const startIdx = Math.max(prevEnd, match.index - 350);
-      const endIdx = Math.min(nextStart, match.index + 450);
-      const chunk = pageHtml.slice(startIdx, endIdx);
-
-      // Download path: /<slug>/episode-2/1080p ya /<slug>/episode-2/4k
-      const epMatch = chunk.match(/\/episode-(\d+)\/([^"'/?#<>\s]+)/i);
-      let epNum = epMatch ? Number(epMatch[1]) : null;
-      let rawQuality = epMatch ? epMatch[2].toUpperCase() : "";
-
-      if (epNum === null) {
-        const textEp = chunk.match(/(?:Episode|Ep)\s*0?(\d+)/i);
-        epNum = textEp ? Number(textEp[1]) : null;
-      }
-
+    // Strategy A: Parse Next.js JSON episode objects ("episodeNumber": X ... "links": [ ... ])
+    const epBlockRegex = /"(?:episodeNumber|episode|number)"\s*:\s*(\d+)\b([\s\S]{0,3500}?)(?="(?:episodeNumber|episode|number)"\s*:\s*\d+\b|<\/script>)/gi;
+    let epBlock;
+    while ((epBlock = epBlockRegex.exec(cleanHtml)) !== null) {
+      const epNum = Number(epBlock[1]);
       if (epNum !== targetEp) continue;
-      seenIds.add(fileId);
 
-      if (!rawQuality) {
-        const qMatch = chunk.match(/(4K|2160p|1080p|720p|480p)/i);
-        rawQuality = qMatch ? qMatch[1].toUpperCase() : "1080P";
+      const blockContent = epBlock[2];
+      const itemRegex = /\{[^{}]*"streamUrl"\s*:\s*"https?:\/\/dl\.aniabyss\.xyz\/watch\/([a-f0-9]+)"[^{}]*\}/gi;
+      let itemMatch;
+
+      while ((itemMatch = itemRegex.exec(blockContent)) !== null) {
+        const objStr = itemMatch[0];
+        const fileId = itemMatch[1];
+        if (seenIds.has(fileId)) continue;
+        seenIds.add(fileId);
+
+        const qMatch = objStr.match(/"quality"\s*:\s*"([^"]+)"/i);
+        const sMatch = objStr.match(/"fileSize"\s*:\s*"([^"]+)"/i);
+        const rawQuality = qMatch ? qMatch[1].toUpperCase() : "1080P";
+        const sizeText = sMatch ? ` • ${sMatch[1]}` : "";
+
+        streams.push({
+          name: `AniAbyss - ${rawQuality}`,
+          title: `${meta.title} S${targetSeason}E${targetEp} [${rawQuality}]${sizeText}`,
+          url: `https://dl.aniabyss.xyz/stream/${fileId}`,
+          quality: rawQuality === "4K" ? "2160p" : rawQuality.toLowerCase(),
+          _order: QUALITY_ORDER[rawQuality] || 99,
+          headers: {
+            "Referer": `https://dl.aniabyss.xyz/watch/${fileId}`,
+            "User-Agent": USER_AGENT
+          },
+          behaviorHints: {
+            bingeGroup: `aniabyss-${rawQuality.toLowerCase()}`
+          }
+        });
       }
-
-      const sizeMatch = chunk.match(/([\d.]+\s*[GM]i?B)/i);
-      const sizeText = sizeMatch ? ` • ${sizeMatch[1]}` : "";
-
-      streams.push({
-        name: `AniAbyss - ${rawQuality}`,
-        title: `${meta.title} S${targetSeason}E${targetEp} [${rawQuality}]${sizeText}`,
-        url: `https://dl.aniabyss.xyz/stream/${fileId}`,
-        quality: rawQuality === "4K" ? "2160p" : rawQuality.toLowerCase(),
-        _order: QUALITY_ORDER[rawQuality] || 99,
-        headers: {
-          "Referer": watchUrl,
-          "User-Agent": USER_AGENT
-        },
-        behaviorHints: {
-          bingeGroup: `aniabyss-${rawQuality.toLowerCase()}`
-        }
-      });
     }
 
-    // Qualities ko 4K -> 1080P -> 720P -> 480P order mein sort karein
+    // Strategy B: Fallback if JSON episode key name differs
+    if (streams.length === 0) {
+      const watchRegex = /https?:\/\/dl\.aniabyss\.xyz\/watch\/([a-f0-9]+)/gi;
+      const allMatches = [...cleanHtml.matchAll(watchRegex)];
+
+      for (let i = 0; i < allMatches.length; i++) {
+        const match = allMatches[i];
+        const fileId = match[1];
+        if (seenIds.has(fileId)) continue;
+
+        const prevEnd = i > 0 ? allMatches[i - 1].index + allMatches[i - 1][0].length : 0;
+        const nextStart = i + 1 < allMatches.length ? allMatches[i + 1].index : cleanHtml.length;
+        const chunk = cleanHtml.slice(Math.max(prevEnd, match.index - 350), Math.min(nextStart, match.index + 450));
+
+        const epMatch = chunk.match(/\/episode-(\d+)\/([^"'/?#<>\s]+)/i) || chunk.match(/"(?:episodeNumber|episode|number)"\s*:\s*(\d+)/i);
+        const epNum = epMatch ? Number(epMatch[1]) : null;
+        if (epNum !== targetEp) continue;
+
+        seenIds.add(fileId);
+        const qMatch = (epMatch && epMatch[2]) ? [null, epMatch[2]] : chunk.match(/"quality"\s*:\s*"([^"]+)"/i) || chunk.match(/(4K|2160p|1080p|720p|480p)/i);
+        const rawQuality = qMatch ? qMatch[1].toUpperCase() : "1080P";
+        const sizeMatch = chunk.match(/([\d.]+\s*[GM]i?B)/i);
+        const sizeText = sizeMatch ? ` • ${sizeMatch[1]}` : "";
+
+        streams.push({
+          name: `AniAbyss - ${rawQuality}`,
+          title: `${meta.title} S${targetSeason}E${targetEp} [${rawQuality}]${sizeText}`,
+          url: `https://dl.aniabyss.xyz/stream/${fileId}`,
+          quality: rawQuality === "4K" ? "2160p" : rawQuality.toLowerCase(),
+          _order: QUALITY_ORDER[rawQuality] || 99,
+          headers: {
+            "Referer": `https://dl.aniabyss.xyz/watch/${fileId}`,
+            "User-Agent": USER_AGENT
+          },
+          behaviorHints: {
+            bingeGroup: `aniabyss-${rawQuality.toLowerCase()}`
+          }
+        });
+      }
+    }
+
     streams.sort((a, b) => a._order - b._order);
     return streams.map(({ _order, ...rest }) => rest);
   } catch (err) {
