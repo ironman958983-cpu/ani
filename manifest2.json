@@ -1,0 +1,19 @@
+{
+  "name": "Aditya-Nuvio-Demo",
+  "version": "1.0.0",
+  "scrapers": [
+    {
+      "id": "aniabyss",
+      "name": "AniAbyss (Demo)",
+      "description": "AniAbyss direct MKV stream demo plugin",
+      "version": "1.0.0",
+      "author": "Aditya",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/aniabyss.js",
+      "enabled": true,
+      "formats": ["mkv"],
+      "logo": "https://www.google.com/s2/favicons?domain=dl.aniabyss.xyz&sz=128",
+      "contentLanguage": ["hi", "ja", "en"]
+    }
+  ]
+}
