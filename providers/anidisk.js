@@ -23,7 +23,6 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
   }
 }
 
-// Pure-JS unpacker for Dean Edwards packed scripts
 function unpackJS(html) {
   const packedRegex = /eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/g;
   let unpackedAll = "";
@@ -53,7 +52,6 @@ function unpackJS(html) {
   return unpackedAll;
 }
 
-// 1. Metadata Resolver (TMDB API -> Brave Search -> Wikidata)
 async function getMetadata(tmdbId, type) {
   const isSeries = type === "series" || type === "tv";
   const endpoint = isSeries ? "tv" : "movie";
@@ -110,7 +108,6 @@ async function getMetadata(tmdbId, type) {
   return null;
 }
 
-// 2. Find watch page HTML on AniDisk (/watch/<slug>/<season>/<episode>)
 async function findWatchHtml(titles, season, episode) {
   const s = season ? Number(season) : 1;
   const e = episode ? Number(episode) : 1;
@@ -137,7 +134,6 @@ async function findWatchHtml(titles, season, episode) {
     } catch (err) {}
   }
 
-  // Fallback: Search via DeadBase API
   for (const t of titles) {
     try {
       const searchRes = await fetchWithTimeout(`${API_BASE}/search?q=${encodeURIComponent(t)}`, {
@@ -163,7 +159,6 @@ async function findWatchHtml(titles, season, episode) {
   return null;
 }
 
-// 3. Resolve embed_url -> extract working HLS stream (hls4 -> hls3 -> hls2)
 async function resolveServerStream(server, metaTitle, season, episode) {
   try {
     const res = await fetchWithTimeout(`${API_BASE}/watch/${server.id}/resolve`, {
@@ -191,39 +186,55 @@ async function resolveServerStream(server, metaTitle, season, episode) {
     const embedOrigin = new URL(embedUrl).origin;
 
     const unpacked = embedHtml.includes("eval(function(p,a,c,k,e,d)") ? unpackJS(embedHtml) : embedHtml;
-    let streamUrl = null;
+    const candidates = [];
 
-    // Strategy A: Parse `var links = {"hls3": "...", "hls4": "...", "hls2": "..."}` in JWPlayer priority order
     const linksMatch = unpacked.match(/var\s+links\s*=\s*(\{[^}]+\})/);
     if (linksMatch) {
       try {
         const linksObj = JSON.parse(linksMatch[1]);
-        streamUrl = linksObj.hls4 || linksObj.hls3 || linksObj.hls2 || Object.values(linksObj)[0];
+        for (const key of ["hls4", "hls3", "hls2"]) {
+          if (linksObj[key]) candidates.push(linksObj[key]);
+        }
       } catch (e) {}
     }
 
-    // Strategy B: Fallback regex for master.txt or .m3u8
-    if (!streamUrl) {
+    if (candidates.length === 0) {
       const fallbackMatch = unpacked.match(/["']((?:https?:\/\/|\/)[^"']+\.(?:m3u8|txt)[^"']*)["']/i);
-      if (fallbackMatch) streamUrl = fallbackMatch[1];
+      if (fallbackMatch) candidates.push(fallbackMatch[1]);
     }
 
-    if (!streamUrl) return null;
-    if (streamUrl.startsWith("/")) {
-      streamUrl = embedOrigin + streamUrl;
+    const streamHeaders = {
+      "Referer": embedUrl,
+      "Origin": embedOrigin,
+      "User-Agent": USER_AGENT
+    };
+
+    // Pick the first candidate that responds with 200 OK and valid #EXTM3U
+    let workingUrl = null;
+    for (const raw of candidates) {
+      const fullUrl = raw.startsWith("/") ? embedOrigin + raw : raw;
+      try {
+        const check = await fetchWithTimeout(fullUrl, { headers: streamHeaders }, 4000);
+        if (check.ok) {
+          const text = await check.text();
+          if (text.includes("#EXTM3U")) {
+            workingUrl = fullUrl;
+            break;
+          }
+        }
+      } catch (e) {}
     }
+
+    if (!workingUrl) return null;
 
     return {
       name: `AniDisk - ${server.name}`,
       title: `${metaTitle} S${season}E${episode} [${server.name} • Multi-Audio]`,
-      url: streamUrl,
+      url: workingUrl,
       quality: "1080p",
-      headers: {
-        "Referer": `${embedOrigin}/`,
-        "Origin": embedOrigin,
-        "User-Agent": USER_AGENT
-      },
+      headers: streamHeaders,
       behaviorHints: {
+        notWebReady: true,
         bingeGroup: `anidisk-${server.name.toLowerCase()}`
       }
     };
@@ -232,7 +243,6 @@ async function resolveServerStream(server, metaTitle, season, episode) {
   }
 }
 
-// 4. Main Nuvio Entry Point
 async function getStreams(tmdbId, type, season, episode) {
   try {
     const meta = await getMetadata(tmdbId, type);
