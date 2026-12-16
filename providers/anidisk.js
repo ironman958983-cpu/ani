@@ -23,7 +23,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
   }
 }
 
-// Pure-JS unpacker for Dean Edwards packed scripts (no eval needed)
+// Pure-JS unpacker for Dean Edwards packed scripts
 function unpackJS(html) {
   const packedRegex = /eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/g;
   let unpackedAll = "";
@@ -137,7 +137,7 @@ async function findWatchHtml(titles, season, episode) {
     } catch (err) {}
   }
 
-  // Fallback: Search via DeadBase API if slug doesn't match directly
+  // Fallback: Search via DeadBase API
   for (const t of titles) {
     try {
       const searchRes = await fetchWithTimeout(`${API_BASE}/search?q=${encodeURIComponent(t)}`, {
@@ -163,7 +163,7 @@ async function findWatchHtml(titles, season, episode) {
   return null;
 }
 
-// 3. Resolve embed_url -> extract direct .m3u8
+// 3. Resolve embed_url -> extract working HLS stream (hls4 -> hls3 -> hls2)
 async function resolveServerStream(server, metaTitle, season, episode) {
   try {
     const res = await fetchWithTimeout(`${API_BASE}/watch/${server.id}/resolve`, {
@@ -188,20 +188,35 @@ async function resolveServerStream(server, metaTitle, season, episode) {
 
     if (!embedRes.ok) return null;
     const embedHtml = await embedRes.text();
+    const embedOrigin = new URL(embedUrl).origin;
 
-    let m3u8Match = embedHtml.match(/https?:\/\/[^"'<>\s]+\.m3u8[^"'<>\s]*/i);
-    if (!m3u8Match && embedHtml.includes("eval(function(p,a,c,k,e,d)")) {
-      const unpacked = unpackJS(embedHtml);
-      m3u8Match = unpacked.match(/https?:\/\/[^"'<>\s]+\.m3u8[^"'<>\s]*/i);
+    const unpacked = embedHtml.includes("eval(function(p,a,c,k,e,d)") ? unpackJS(embedHtml) : embedHtml;
+    let streamUrl = null;
+
+    // Strategy A: Parse `var links = {"hls3": "...", "hls4": "...", "hls2": "..."}` in JWPlayer priority order
+    const linksMatch = unpacked.match(/var\s+links\s*=\s*(\{[^}]+\})/);
+    if (linksMatch) {
+      try {
+        const linksObj = JSON.parse(linksMatch[1]);
+        streamUrl = linksObj.hls4 || linksObj.hls3 || linksObj.hls2 || Object.values(linksObj)[0];
+      } catch (e) {}
     }
 
-    if (!m3u8Match) return null;
+    // Strategy B: Fallback regex for master.txt or .m3u8
+    if (!streamUrl) {
+      const fallbackMatch = unpacked.match(/["']((?:https?:\/\/|\/)[^"']+\.(?:m3u8|txt)[^"']*)["']/i);
+      if (fallbackMatch) streamUrl = fallbackMatch[1];
+    }
 
-    const embedOrigin = new URL(embedUrl).origin;
+    if (!streamUrl) return null;
+    if (streamUrl.startsWith("/")) {
+      streamUrl = embedOrigin + streamUrl;
+    }
+
     return {
       name: `AniDisk - ${server.name}`,
       title: `${metaTitle} S${season}E${episode} [${server.name} • Multi-Audio]`,
-      url: m3u8Match[0],
+      url: streamUrl,
       quality: "1080p",
       headers: {
         "Referer": `${embedOrigin}/`,
