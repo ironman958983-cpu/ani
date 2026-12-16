@@ -22,7 +22,7 @@ async function getTmdbDetails(tmdbId, type) {
     const data = await res.json();
     return {
       title: data.name || data.title || "",
-      seasons: data.seasons || []
+      originalTitle: data.original_name || data.original_title || ""
     };
   } catch (e) {
     return null;
@@ -44,6 +44,60 @@ async function fetchHtml(url) {
   }
 }
 
+// Direct slug + AniAbyss search fallback se anime page dhoondhna
+async function findAnimePage(title, season) {
+  const baseSlug = slugify(title);
+  const candidateUrls = [];
+
+  if (season && Number(season) > 1) {
+    candidateUrls.push(`${BASE_URL}/anime/${baseSlug}-season-${season}`);
+    candidateUrls.push(`${BASE_URL}/anime/${baseSlug}-${season}`);
+  }
+  candidateUrls.push(`${BASE_URL}/anime/${baseSlug}`);
+
+  for (const url of candidateUrls) {
+    const html = await fetchHtml(url);
+    if (html && html.includes("dl.aniabyss.xyz/watch/")) {
+      return { url, html };
+    }
+  }
+
+  // Fallback: Search endpoints check karein
+  const searchUrls = [
+    `${BASE_URL}/browse?search=${encodeURIComponent(title)}`,
+    `${BASE_URL}/search?q=${encodeURIComponent(title)}`,
+    `${BASE_URL}/?s=${encodeURIComponent(title)}`
+  ];
+
+  for (const sUrl of searchUrls) {
+    const sHtml = await fetchHtml(sUrl);
+    if (!sHtml) continue;
+    const $ = cheerio.load(sHtml);
+    const links = [];
+
+    $('a[href*="/anime/"]').each((_, el) => {
+      const href = $(el).attr("href");
+      if (href) {
+        const full = href.startsWith("http") ? href : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;
+        if (!links.includes(full)) links.push(full);
+      }
+    });
+
+    if (links.length > 0) {
+      const seasonLink = season && Number(season) > 1
+        ? links.find((l) => l.includes(`season-${season}`) || l.endsWith(`-${season}`))
+        : null;
+      const targetUrl = seasonLink || links[0];
+      const pageHtml = await fetchHtml(targetUrl);
+      if (pageHtml && pageHtml.includes("dl.aniabyss.xyz/watch/")) {
+        return { url: targetUrl, html: pageHtml };
+      }
+    }
+  }
+
+  return null;
+}
+
 async function getStreams(tmdbId, type, season, episode) {
   try {
     const meta = await getTmdbDetails(tmdbId, type);
@@ -53,42 +107,26 @@ async function getStreams(tmdbId, type, season, episode) {
     let targetSeason = season ? Number(season) : 1;
     let targetEp = episode ? Number(episode) : 1;
 
-    // Special handling: Agar TMDB mein S1 ke andar 25+ episodes hain (jaise Blue Box S1 E26 = Season 2 Ep 1)
+    // TMDB absolute episode offset handling (e.g., Blue Box S1 E26 -> Season 2 Ep 1)
     if (targetSeason === 1 && targetEp > 25) {
-      const s2Slug = `${BASE_URL}/anime/${baseSlug}-season-2`;
-      const s2Html = await fetchHtml(s2Slug);
+      const s2Html = await fetchHtml(`${BASE_URL}/anime/${baseSlug}-season-2`);
       if (s2Html && s2Html.includes("dl.aniabyss.xyz/watch/")) {
         targetSeason = 2;
         targetEp = targetEp - 25;
       }
     }
 
-    const candidateUrls = [];
-    if (targetSeason > 1) {
-      candidateUrls.push(`${BASE_URL}/anime/${baseSlug}-season-${targetSeason}`);
-      candidateUrls.push(`${BASE_URL}/anime/${baseSlug}-${targetSeason}`);
-    }
-    candidateUrls.push(`${BASE_URL}/anime/${baseSlug}`);
-
-    let pageHtml = null;
-    for (const url of candidateUrls) {
-      const html = await fetchHtml(url);
-      if (html && html.includes("dl.aniabyss.xyz/watch/")) {
-        pageHtml = html;
-        break;
-      }
-    }
-
-    if (!pageHtml) {
-      console.log(`[AniAbyss] Page HTML ya watch links nahi mile for ${baseSlug}`);
+    console.log(`[AniAbyss] Searching: ${meta.title} | S${targetSeason}E${targetEp}`);
+    const pageData = await findAnimePage(meta.title, targetSeason);
+    if (!pageData || !pageData.html) {
+      console.log(`[AniAbyss] Page nahi mila for ${meta.title}`);
       return [];
     }
 
-    const $ = cheerio.load(pageHtml);
+    const $ = cheerio.load(pageData.html);
     const streams = [];
     const seenIds = new Set();
 
-    // Method 1: DOM elements se episode aur watch links match karna
     $('a[href*="dl.aniabyss.xyz/watch/"]').each((_, el) => {
       const watchUrl = $(el).attr("href");
       const idMatch = watchUrl && watchUrl.match(/\/watch\/([a-f0-9]+)/i);
@@ -134,25 +172,7 @@ async function getStreams(tmdbId, type, season, episode) {
       });
     });
 
-    // Method 2 (Fallback): Agar episode numbering match nahi hui toh page par maujood saare watch links dikha dein
-    if (streams.length === 0) {
-      const allMatches = [...pageHtml.matchAll(/https:\/\/dl\.aniabyss\.xyz\/watch\/([a-f0-9]+)/gi)];
-      allMatches.forEach((m, idx) => {
-        const fileId = m[1];
-        if (seenIds.has(fileId)) return;
-        seenIds.add(fileId);
-        streams.push({
-          name: `AniAbyss - Link ${idx + 1}`,
-          title: `${meta.title} (Stream #${idx + 1})`,
-          url: `https://dl.aniabyss.xyz/stream/${fileId}`,
-          headers: {
-            "Referer": `https://dl.aniabyss.xyz/watch/${fileId}`,
-            "User-Agent": USER_AGENT
-          }
-        });
-      });
-    }
-
+    console.log(`[AniAbyss] Found ${streams.length} streams`);
     return streams;
   } catch (err) {
     console.log("[AniAbyss] Error:", err.message);
