@@ -1,11 +1,11 @@
 {
-  "name": "Ianime",
+  "name": "HindiAnime",
   "version": "1.0.9",
   "scrapers": [
     {
       "id": "aniabyss",
       "name": "AniAbyss",
-      "description": "AniAbyss Anime in hindi",
+      "description": "Anime in hindi",
       "version": "1.0.0",
       "author": "Eren",
       "supportedTypes": ["movie", "tv"],
