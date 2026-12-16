@@ -13,7 +13,7 @@ function slugify(text) {
     .replace(/^-+|-+$/g, "");
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -108,48 +108,61 @@ async function getMetadata(tmdbId, type) {
   return null;
 }
 
+async function tryFetchWatchPage(url) {
+  try {
+    const res = await fetchWithTimeout(url, {
+      headers: { "User-Agent": USER_AGENT, "Referer": `${SITE_URL}/` }
+    }, 6000);
+    if (res.ok) {
+      const html = await res.text();
+      if (html.includes("link_server_id")) return html;
+    }
+  } catch (err) {}
+  return null;
+}
+
 async function findWatchHtml(titles, season, episode) {
   const s = season ? Number(season) : 1;
   const e = episode ? Number(episode) : 1;
-  const slugs = new Set();
+  const candidateUrls = new Set();
 
   for (const t of titles) {
     const base = slugify(t);
-    if (base) {
-      slugs.add(base);
-      slugs.add(base.replace(/-/g, ""));
+    if (!base) continue;
+    const compact = base.replace(/-/g, "");
+
+    candidateUrls.add(`${SITE_URL}/watch/${base}/${s}/${e}`);
+    if (compact !== base) candidateUrls.add(`${SITE_URL}/watch/${compact}/${s}/${e}`);
+
+    // Handle anime listed as separate entries per season (e.g. /watch/name-season-2/1/1)
+    if (s > 1) {
+      candidateUrls.add(`${SITE_URL}/watch/${base}-season-${s}/1/${e}`);
+      candidateUrls.add(`${SITE_URL}/watch/${base}-${s}/1/${e}`);
     }
   }
 
-  for (const slug of slugs) {
-    try {
-      const url = `${SITE_URL}/watch/${slug}/${s}/${e}`;
-      const res = await fetchWithTimeout(url, {
-        headers: { "User-Agent": USER_AGENT, "Referer": `${SITE_URL}/` }
-      });
-      if (res.ok) {
-        const html = await res.text();
-        if (html.includes("link_server_id")) return html;
-      }
-    } catch (err) {}
+  for (const url of candidateUrls) {
+    const html = await tryFetchWatchPage(url);
+    if (html) return html;
   }
 
+  // Fallback: Search DeadBase API and test top 5 matches
   for (const t of titles) {
     try {
       const searchRes = await fetchWithTimeout(`${API_BASE}/search?q=${encodeURIComponent(t)}`, {
         headers: { "User-Agent": USER_AGENT, "Origin": SITE_URL, "Referer": `${SITE_URL}/` }
-      });
+      }, 6000);
       if (searchRes.ok) {
         const json = await searchRes.json();
-        const items = json?.data || json?.results || (Array.isArray(json) ? json : []);
-        const firstSlug = items[0]?.slug;
-        if (firstSlug) {
-          const wRes = await fetchWithTimeout(`${SITE_URL}/watch/${firstSlug}/${s}/${e}`, {
-            headers: { "User-Agent": USER_AGENT, "Referer": `${SITE_URL}/` }
-          });
-          if (wRes.ok) {
-            const html = await wRes.text();
-            if (html.includes("link_server_id")) return html;
+        const items = (json?.data || json?.results || (Array.isArray(json) ? json : [])).slice(0, 5);
+        for (const item of items) {
+          if (!item?.slug) continue;
+          const html1 = await tryFetchWatchPage(`${SITE_URL}/watch/${item.slug}/${s}/${e}`);
+          if (html1) return html1;
+
+          if (s > 1) {
+            const html2 = await tryFetchWatchPage(`${SITE_URL}/watch/${item.slug}/1/${e}`);
+            if (html2) return html2;
           }
         }
       }
@@ -159,10 +172,9 @@ async function findWatchHtml(titles, season, episode) {
   return null;
 }
 
-// Verify that master playlist + sub-playlist + first video segment actually return 200 OK
 async function isPlayableHls(masterUrl, headers) {
   try {
-    const mRes = await fetchWithTimeout(masterUrl, { headers }, 4000);
+    const mRes = await fetchWithTimeout(masterUrl, { headers }, 7000);
     if (!mRes.ok) return false;
     const mText = await mRes.text();
     if (!mText.includes("#EXTM3U")) return false;
@@ -171,7 +183,7 @@ async function isPlayableHls(masterUrl, headers) {
     if (!firstUri) return true;
 
     const subUrl = new URL(firstUri.trim(), masterUrl).href;
-    const sRes = await fetchWithTimeout(subUrl, { headers }, 4000);
+    const sRes = await fetchWithTimeout(subUrl, { headers }, 7000);
     if (!sRes.ok) return false;
     const sText = await sRes.text();
     if (!sText.includes("#EXTM3U")) return false;
@@ -180,7 +192,7 @@ async function isPlayableHls(masterUrl, headers) {
     if (!segLine) return true;
 
     const segUrl = new URL(segLine.trim(), subUrl).href;
-    const segRes = await fetchWithTimeout(segUrl, { headers }, 4000);
+    const segRes = await fetchWithTimeout(segUrl, { headers }, 7000);
     return segRes.ok;
   } catch (e) {
     return false;
@@ -195,14 +207,13 @@ async function resolveServerStream(server, metaTitle, season, episode) {
         "Origin": SITE_URL,
         "Referer": `${SITE_URL}/`
       }
-    }, 5000);
+    }, 8000);
 
     if (!res.ok) return null;
     const data = await res.json();
     let embedUrl = data?.embed_url;
     if (!embedUrl) return null;
 
-    // Replace ISP-blocked StreamHG domain with working vibuxer.com mirror
     embedUrl = embedUrl.replace(/^https?:\/\/hgcloud\.to\//i, "https://vibuxer.com/");
 
     const embedRes = await fetchWithTimeout(embedUrl, {
@@ -210,7 +221,7 @@ async function resolveServerStream(server, metaTitle, season, episode) {
         "User-Agent": USER_AGENT,
         "Referer": `${SITE_URL}/`
       }
-    }, 5000);
+    }, 9000);
 
     if (!embedRes.ok) return null;
     const embedHtml = await embedRes.text();
@@ -292,6 +303,8 @@ async function getStreams(tmdbId, type, season, episode) {
     }
 
     if (servers.length === 0) return [];
+
+    servers.sort((a, b) => (b.name.toLowerCase().includes("streamhg") ? 1 : 0) - (a.name.toLowerCase().includes("streamhg") ? 1 : 0));
 
     const results = await Promise.all(
       servers.map((srv) => resolveServerStream(srv, meta.title, targetSeason, targetEp))
