@@ -1,0 +1,258 @@
+"use strict";
+
+const cheerio = require("cheerio-without-node-native");
+
+const SITE_URL = "https://anidisk.org";
+const API_BASE = "https://api.deadbase.host/api/v1/public";
+const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+function slugify(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Pure-JS unpacker for Dean Edwards packed scripts (no eval needed)
+function unpackJS(html) {
+  const packedRegex = /eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/g;
+  let unpackedAll = "";
+  let match;
+
+  while ((match = packedRegex.exec(html)) !== null) {
+    let p = match[1];
+    const a = parseInt(match[2], 10);
+    let c = parseInt(match[3], 10);
+    const k = match[4].split("|");
+
+    const encode = (num) => {
+      const prefix = num < a ? "" : encode(Math.floor(num / a));
+      const rem = num % a;
+      const suffix = rem > 35 ? String.fromCharCode(rem + 29) : rem.toString(36);
+      return prefix + suffix;
+    };
+
+    while (c--) {
+      if (k[c]) {
+        p = p.replace(new RegExp("\\b" + encode(c) + "\\b", "g"), k[c]);
+      }
+    }
+    unpackedAll += "\n" + p;
+  }
+
+  return unpackedAll;
+}
+
+// 1. Metadata Resolver (TMDB API -> Brave Search -> Wikidata)
+async function getMetadata(tmdbId, type) {
+  const isSeries = type === "series" || type === "tv";
+  const endpoint = isSeries ? "tv" : "movie";
+
+  try {
+    const res = await fetchWithTimeout(`https://api.themoviedb.org/3/${endpoint}/${tmdbId}?api_key=439c478a771f35c05022f9feabcca01c`);
+    if (res.ok) {
+      const data = await res.json();
+      const title = data.name || data.title;
+      if (title) {
+        return { title, allTitles: [title, data.original_name].filter(Boolean) };
+      }
+    }
+  } catch (e) {}
+
+  try {
+    const searchUrl = `https://search.brave.com/search?q=${encodeURIComponent(`site:themoviedb.org/${endpoint}/${tmdbId}`)}`;
+    const res = await fetchWithTimeout(searchUrl, { headers: { "User-Agent": USER_AGENT } });
+    if (res.ok) {
+      const html = await res.text();
+      const $ = cheerio.load(html);
+      const match = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+      const heading = $(".snippet-title").first().text().trim() || (match ? match[1] : "");
+      if (heading && !heading.toLowerCase().includes("brave search")) {
+        const cleanTitle = heading
+          .replace(/\s*\((?:TV Series|Movie|TV Mini Series)?\s*\d{4}.*$/i, "")
+          .replace(/\s*—\s*The Movie Database.*$/i, "")
+          .trim();
+        if (cleanTitle) return { title: cleanTitle, allTitles: [cleanTitle] };
+      }
+    }
+  } catch (e) {}
+
+  try {
+    const searchWd = `https://www.wikidata.org/w/api.php?action=query&list=search&srsearch=haswbstatement:P4983=${tmdbId}&format=json`;
+    const sRes = await fetchWithTimeout(searchWd);
+    if (sRes.ok) {
+      const sJson = await sRes.json();
+      const qid = sJson?.query?.search?.[0]?.title;
+      if (qid) {
+        const eRes = await fetchWithTimeout(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=labels|aliases&languages=en&format=json`);
+        if (eRes.ok) {
+          const eJson = await eRes.json();
+          const entity = eJson?.entities?.[qid];
+          const label = entity?.labels?.en?.value || "";
+          const aliases = (entity?.aliases?.en || []).map((a) => a.value);
+          const titles = [label, ...aliases].filter(Boolean);
+          if (titles.length > 0) return { title: titles[0], allTitles: titles };
+        }
+      }
+    }
+  } catch (e) {}
+
+  return null;
+}
+
+// 2. Find watch page HTML on AniDisk (/watch/<slug>/<season>/<episode>)
+async function findWatchHtml(titles, season, episode) {
+  const s = season ? Number(season) : 1;
+  const e = episode ? Number(episode) : 1;
+  const slugs = new Set();
+
+  for (const t of titles) {
+    const base = slugify(t);
+    if (base) {
+      slugs.add(base);
+      slugs.add(base.replace(/-/g, ""));
+    }
+  }
+
+  for (const slug of slugs) {
+    try {
+      const url = `${SITE_URL}/watch/${slug}/${s}/${e}`;
+      const res = await fetchWithTimeout(url, {
+        headers: { "User-Agent": USER_AGENT, "Referer": `${SITE_URL}/` }
+      });
+      if (res.ok) {
+        const html = await res.text();
+        if (html.includes("link_server_id")) return html;
+      }
+    } catch (err) {}
+  }
+
+  // Fallback: Search via DeadBase API if slug doesn't match directly
+  for (const t of titles) {
+    try {
+      const searchRes = await fetchWithTimeout(`${API_BASE}/search?q=${encodeURIComponent(t)}`, {
+        headers: { "User-Agent": USER_AGENT, "Origin": SITE_URL, "Referer": `${SITE_URL}/` }
+      });
+      if (searchRes.ok) {
+        const json = await searchRes.json();
+        const items = json?.data || json?.results || (Array.isArray(json) ? json : []);
+        const firstSlug = items[0]?.slug;
+        if (firstSlug) {
+          const wRes = await fetchWithTimeout(`${SITE_URL}/watch/${firstSlug}/${s}/${e}`, {
+            headers: { "User-Agent": USER_AGENT, "Referer": `${SITE_URL}/` }
+          });
+          if (wRes.ok) {
+            const html = await wRes.text();
+            if (html.includes("link_server_id")) return html;
+          }
+        }
+      }
+    } catch (err) {}
+  }
+
+  return null;
+}
+
+// 3. Resolve embed_url -> extract direct .m3u8
+async function resolveServerStream(server, metaTitle, season, episode) {
+  try {
+    const res = await fetchWithTimeout(`${API_BASE}/watch/${server.id}/resolve`, {
+      headers: {
+        "User-Agent": USER_AGENT,
+        "Origin": SITE_URL,
+        "Referer": `${SITE_URL}/`
+      }
+    }, 5000);
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const embedUrl = data?.embed_url;
+    if (!embedUrl) return null;
+
+    const embedRes = await fetchWithTimeout(embedUrl, {
+      headers: {
+        "User-Agent": USER_AGENT,
+        "Referer": `${SITE_URL}/`
+      }
+    }, 5000);
+
+    if (!embedRes.ok) return null;
+    const embedHtml = await embedRes.text();
+
+    let m3u8Match = embedHtml.match(/https?:\/\/[^"'<>\s]+\.m3u8[^"'<>\s]*/i);
+    if (!m3u8Match && embedHtml.includes("eval(function(p,a,c,k,e,d)")) {
+      const unpacked = unpackJS(embedHtml);
+      m3u8Match = unpacked.match(/https?:\/\/[^"'<>\s]+\.m3u8[^"'<>\s]*/i);
+    }
+
+    if (!m3u8Match) return null;
+
+    const embedOrigin = new URL(embedUrl).origin;
+    return {
+      name: `AniDisk - ${server.name}`,
+      title: `${metaTitle} S${season}E${episode} [${server.name} • Multi-Audio]`,
+      url: m3u8Match[0],
+      quality: "1080p",
+      headers: {
+        "Referer": `${embedOrigin}/`,
+        "Origin": embedOrigin,
+        "User-Agent": USER_AGENT
+      },
+      behaviorHints: {
+        bingeGroup: `anidisk-${server.name.toLowerCase()}`
+      }
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+// 4. Main Nuvio Entry Point
+async function getStreams(tmdbId, type, season, episode) {
+  try {
+    const meta = await getMetadata(tmdbId, type);
+    if (!meta || !meta.title) return [];
+
+    const targetSeason = season ? Number(season) : 1;
+    const targetEp = episode ? Number(episode) : 1;
+
+    const watchHtml = await findWatchHtml(meta.allTitles, targetSeason, targetEp);
+    if (!watchHtml) return [];
+
+    const cleanHtml = watchHtml.replace(/\\"/g, '"');
+    const serverRegex = /\{"name"\s*:\s*"([^"]+)"\s*,\s*"link_server_id"\s*:\s*(\d+)/g;
+    const servers = [];
+    const seenIds = new Set();
+    let match;
+
+    while ((match = serverRegex.exec(cleanHtml)) !== null) {
+      const name = match[1];
+      const id = Number(match[2]);
+      if (seenIds.has(id) || name.toLowerCase() === "hydrax") continue;
+      seenIds.add(id);
+      servers.push({ name, id });
+    }
+
+    if (servers.length === 0) return [];
+
+    const results = await Promise.all(
+      servers.map((srv) => resolveServerStream(srv, meta.title, targetSeason, targetEp))
+    );
+
+    return results.filter(Boolean);
+  } catch (err) {
+    return [];
+  }
+}
+
+module.exports = { getStreams };
