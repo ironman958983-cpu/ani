@@ -28,15 +28,18 @@
       "logo": "https://www.google.com/s2/favicons?domain=anidisk.org&sz=128",
       "contentLanguage": ["hi", "ja", "en"]
     },
-    {
-  "id": "animesalt",
-  "name": "AnimeSalt (Hindi Dub)",
-  "description": "Hindi, English & Japanese Multi-Audio Anime streams from AnimeSalt",
-  "version": "1.0.0",
-  "author": "Aditya",
-  "supportedTypes": ["series", "movie"],
-  "filename": "providers/animesalt.js",
-  "enabled": true
-}
+   {
+      "id": "animesalt",
+      "name": "AnimeSalt (Hindi Dub)",
+      "description": "Hindi, English & Japanese Multi-Audio Anime streams from AnimeSalt",
+      "version": "1.0.1",
+      "author": "Aditya",
+      "supportedTypes": ["movie", "tv"],
+      "filename": "providers/animesalt.js",
+      "enabled": true,
+      "formats": ["m3u8"],
+      "logo": "https://www.google.com/s2/favicons?domain=animesalt.cx&sz=128",
+      "contentLanguage": ["hi", "ja", "en"]
+    }
   ]
 }
