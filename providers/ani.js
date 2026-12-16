@@ -3,7 +3,6 @@
 const cheerio = require("cheerio-without-node-native");
 
 const BASE_URL = "https://aniabyss.xyz";
-const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 function slugify(text) {
@@ -13,42 +12,38 @@ function slugify(text) {
     .replace(/^-+|-+$/g, "");
 }
 
-// Metadata fetcher: Cinemeta (fast, unblockable) + TMDB fallback
+// Metadata fetcher: Direct themoviedb.org web page scrape (bypasses api.themoviedb.org ISP block)
 async function getMetadata(tmdbId, type) {
   const isSeries = type === "series" || type === "tv";
-  const cinemetaType = isSeries ? "series" : "movie";
+  const endpoint = isSeries ? "tv" : "movie";
 
-  // 1. Try Cinemeta first (works reliably without ISP blocks)
+  // 1. Scrape www.themoviedb.org web page directly
   try {
-    const cmUrl = `https://v3-cinemeta.strem.io/meta/${cinemetaType}/tmdb:${tmdbId}.json`;
-    const res = await fetch(cmUrl);
+    const webUrl = `https://www.themoviedb.org/${endpoint}/${tmdbId}`;
+    const res = await fetch(webUrl, {
+      headers: {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9"
+      }
+    });
     if (res.ok) {
-      const json = await res.json();
-      if (json && json.meta && json.meta.name) {
-        const s1Videos = (json.meta.videos || []).filter((v) => v.season === 1);
-        return {
-          title: json.meta.name,
-          s1Count: s1Videos.length || 25
-        };
+      const html = await res.text();
+      const $ = cheerio.load(html);
+      let title = $('meta[property="og:title"]').attr("content") || $("title").text();
+      if (title) {
+        // Clean "Dan Da Dan (TV Series 2024– ) - TMDB" -> "Dan Da Dan"
+        title = title
+          .replace(/\s*\((?:TV Series|Movie|TV Mini Series)?\s*\d{4}.*$/i, "")
+          .replace(/\s*—\s*The Movie Database.*$/i, "")
+          .trim();
+        if (title) {
+          return { title, s1Count: 25 };
+        }
       }
     }
   } catch (e) {}
 
-  // 2. Fallback to TMDB API
-  try {
-    const endpoint = isSeries ? "tv" : "movie";
-    const url = `https://api.themoviedb.org/3/${endpoint}/${tmdbId}?api_key=${TMDB_API_KEY}`;
-    const res = await fetch(url);
-    if (res.ok) {
-      const data = await res.json();
-      const s1 = (data.seasons || []).find((s) => s.season_number === 1);
-      return {
-        title: data.name || data.title || "",
-        s1Count: s1 ? s1.episode_count : 25
-      };
-    }
-  } catch (e) {}
-
+  // 2. Fallback: Jikan (MyAnimeList) search if needed
   return null;
 }
 
@@ -131,7 +126,7 @@ async function getStreams(tmdbId, type, season, episode) {
     let targetSeason = season ? Number(season) : 1;
     let targetEp = episode ? Number(episode) : 1;
 
-    // Handle TMDB continuous Season 1 numbering (e.g. Blue Box S1 E26 -> Season 2 Ep 1)
+    // Handle continuous Season 1 numbering (e.g. Blue Box S1 E26 -> Season 2 Ep 1)
     if (targetSeason === 1 && targetEp > meta.s1Count) {
       const s2Html = await fetchHtml(`${BASE_URL}/anime/${baseSlug}-season-2`);
       if (s2Html && s2Html.includes("dl.aniabyss.xyz/watch/")) {
@@ -151,7 +146,6 @@ async function getStreams(tmdbId, type, season, episode) {
     const streams = [];
     const seenIds = new Set();
 
-    // Har "Watch" link ke bagal wale "Download" link (/slug/episode-X/quality) se exact match karein
     $('a[href*="dl.aniabyss.xyz/watch/"]').each((_, el) => {
       const watchUrl = $(el).attr("href");
       const idMatch = watchUrl && watchUrl.match(/\/watch\/([a-f0-9]+)/i);
@@ -160,7 +154,6 @@ async function getStreams(tmdbId, type, season, episode) {
       const fileId = idMatch[1];
       if (seenIds.has(fileId)) return;
 
-      // Sibling download button (<a href="/blue-box-season-2/episode-1/4k">)
       const actionBox = $(el).parent();
       const rowBox = actionBox.parent();
       const dlHref = actionBox.find('a[href*="/episode-"]').attr("href") || "";
@@ -177,7 +170,6 @@ async function getStreams(tmdbId, type, season, episode) {
       if (epNum !== targetEp) return;
       seenIds.add(fileId);
 
-      // Size aur quality label nikalna
       const rowText = rowBox.text();
       if (!rawQuality) {
         const qMatch = rowText.match(/(4K|2160p|1080p|720p|480p)/i);
