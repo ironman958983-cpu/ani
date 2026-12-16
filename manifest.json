@@ -1,6 +1,6 @@
 {
-  "name": "Anime",
-  "version": "1.0.5",
+  "name": "Anianime",
+  "version": "1.0.6",
   "scrapers": [
     {
       "id": "aniabyss",
