@@ -1,13 +1,13 @@
 {
-  "name": "Aditya-Nuvio-Demo",
+  "name": "Anime",
   "version": "1.0.5",
   "scrapers": [
     {
       "id": "aniabyss",
-      "name": "AniAbyss (Demo)",
+      "name": "AniAbyss",
       "description": "AniAbyss direct MKV stream demo plugin",
       "version": "1.0.0",
-      "author": "Aditya",
+      "author": "Eren",
       "supportedTypes": ["movie", "tv"],
       "filename": "providers/ani.js",
       "enabled": true,
