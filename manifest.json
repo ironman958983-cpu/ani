@@ -9,7 +9,7 @@
       "version": "1.0.0",
       "author": "Aditya",
       "supportedTypes": ["movie", "tv"],
-      "filename": "providers/aniabyss.js",
+      "filename": "providers/ani.js",
       "enabled": true,
       "formats": ["mkv"],
       "logo": "https://www.google.com/s2/favicons?domain=dl.aniabyss.xyz&sz=128",
