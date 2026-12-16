@@ -159,6 +159,34 @@ async function findWatchHtml(titles, season, episode) {
   return null;
 }
 
+// Verify that master playlist + sub-playlist + first video segment actually return 200 OK
+async function isPlayableHls(masterUrl, headers) {
+  try {
+    const mRes = await fetchWithTimeout(masterUrl, { headers }, 4000);
+    if (!mRes.ok) return false;
+    const mText = await mRes.text();
+    if (!mText.includes("#EXTM3U")) return false;
+
+    const firstUri = mText.split("\n").find((l) => l.trim() && !l.startsWith("#"));
+    if (!firstUri) return true;
+
+    const subUrl = new URL(firstUri.trim(), masterUrl).href;
+    const sRes = await fetchWithTimeout(subUrl, { headers }, 4000);
+    if (!sRes.ok) return false;
+    const sText = await sRes.text();
+    if (!sText.includes("#EXTM3U")) return false;
+
+    const segLine = sText.split("\n").find((l) => l.trim() && !l.startsWith("#"));
+    if (!segLine) return true;
+
+    const segUrl = new URL(segLine.trim(), subUrl).href;
+    const segRes = await fetchWithTimeout(segUrl, { headers }, 4000);
+    return segRes.ok;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function resolveServerStream(server, metaTitle, season, episode) {
   try {
     const res = await fetchWithTimeout(`${API_BASE}/watch/${server.id}/resolve`, {
@@ -171,8 +199,11 @@ async function resolveServerStream(server, metaTitle, season, episode) {
 
     if (!res.ok) return null;
     const data = await res.json();
-    const embedUrl = data?.embed_url;
+    let embedUrl = data?.embed_url;
     if (!embedUrl) return null;
+
+    // Replace ISP-blocked StreamHG domain with working vibuxer.com mirror
+    embedUrl = embedUrl.replace(/^https?:\/\/hgcloud\.to\//i, "https://vibuxer.com/");
 
     const embedRes = await fetchWithTimeout(embedUrl, {
       headers: {
@@ -209,20 +240,13 @@ async function resolveServerStream(server, metaTitle, season, episode) {
       "User-Agent": USER_AGENT
     };
 
-    // Pick the first candidate that responds with 200 OK and valid #EXTM3U
     let workingUrl = null;
     for (const raw of candidates) {
       const fullUrl = raw.startsWith("/") ? embedOrigin + raw : raw;
-      try {
-        const check = await fetchWithTimeout(fullUrl, { headers: streamHeaders }, 4000);
-        if (check.ok) {
-          const text = await check.text();
-          if (text.includes("#EXTM3U")) {
-            workingUrl = fullUrl;
-            break;
-          }
-        }
-      } catch (e) {}
+      if (await isPlayableHls(fullUrl, streamHeaders)) {
+        workingUrl = fullUrl;
+        break;
+      }
     }
 
     if (!workingUrl) return null;
@@ -234,7 +258,6 @@ async function resolveServerStream(server, metaTitle, season, episode) {
       quality: "1080p",
       headers: streamHeaders,
       behaviorHints: {
-        notWebReady: true,
         bingeGroup: `anidisk-${server.name.toLowerCase()}`
       }
     };
